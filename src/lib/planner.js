@@ -1,0 +1,316 @@
+/**
+ * Pure compression planning and bitrate budgeting engine.
+ * Guarantees universal MP4 (H.264 + AAC) outputs strictly under 20 MB (decimal).
+ */
+
+export const HARD_LIMIT_BYTES = 20_000_000; // 20.00 MB decimal (19.07 MiB)
+export const VERIFY_LIMIT_BYTES = 19_900_000; // 19.90 MB strict pass threshold
+export const INITIAL_TARGET_BYTES = 18_700_000; // ~6.5% headroom for MP4 muxing & VBR peaks
+
+/**
+ * Round a dimension down to the nearest even integer >= 2 (required for yuv420p H.264).
+ */
+export function toEven(value) {
+  const rounded = Math.round(value);
+  const even = rounded - (rounded % 2);
+  return Math.max(2, even);
+}
+
+/**
+ * Compute target even dimensions when clamping the short side (handles both landscape & portrait).
+ * Never upscales.
+ */
+export function computeScaledDimensions(width, height, maxShortSide) {
+  if (!width || !height) {
+    return { outWidth: null, outHeight: null, scaled: false };
+  }
+
+  const origW = toEven(width);
+  const origH = toEven(height);
+  const shortSide = Math.min(origW, origH);
+
+  if (!maxShortSide || shortSide <= maxShortSide) {
+    return { outWidth: origW, outHeight: origH, scaled: false };
+  }
+
+  const ratio = maxShortSide / shortSide;
+  const outWidth = toEven(origW * ratio);
+  const outHeight = toEven(origH * ratio);
+  const scaled = outWidth < origW || outHeight < origH;
+
+  return { outWidth, outHeight, scaled };
+}
+
+/**
+ * Choose transparent yet budget-appropriate AAC audio bitrate.
+ */
+export function chooseAudioConfig(totalBitrateKbps, hasAudio = true) {
+  if (!hasAudio) {
+    return { audioKbps: 0, channels: 0 };
+  }
+  if (totalBitrateKbps >= 2200) {
+    return { audioKbps: 128, channels: 2 };
+  }
+  if (totalBitrateKbps >= 950) {
+    return { audioKbps: 96, channels: 2 };
+  }
+  if (totalBitrateKbps >= 450) {
+    return { audioKbps: 64, channels: 2 };
+  }
+  return { audioKbps: 48, channels: 1 };
+}
+
+/**
+ * Recommended max short-side resolution for H.264 clarity at a given video bitrate.
+ */
+export function recommendedMaxShortSide(videoBitrateKbps) {
+  if (videoBitrateKbps >= 6500) return 2160;
+  if (videoBitrateKbps >= 2100) return 1080;
+  if (videoBitrateKbps >= 950) return 720;
+  if (videoBitrateKbps >= 420) return 480;
+  return 360;
+}
+
+/**
+ * Visually lossless (Constrained CRF) threshold by short-side resolution.
+ */
+function generousBitrateThreshold(shortSide) {
+  if (shortSide >= 1800) return 12000;
+  if (shortSide >= 1000) return 4500;
+  if (shortSide >= 680) return 2400;
+  if (shortSide >= 440) return 1100;
+  return 650;
+}
+
+/**
+ * Build FFmpeg command-line arguments from a computed plan.
+ */
+export function buildFfmpegArgs({
+  inputPath,
+  outputPath,
+  outWidth,
+  outHeight,
+  scaled,
+  fpsCap,
+  videoBitrateKbps,
+  audioKbps,
+  audioChannels,
+  rateControl,
+  crf = 19,
+  preset = 'fast',
+}) {
+  const args = ['-i', inputPath];
+
+  // Video filter chain: ensure even dimensions and optional high-quality Lanczos downscale
+  const filters = [];
+  if (outWidth && outHeight) {
+    if (scaled) {
+      filters.push(`scale=${outWidth}:${outHeight}:flags=lanczos`);
+    } else {
+      filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+    }
+  } else {
+    filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+  }
+
+  if (fpsCap) {
+    filters.push(`fps=${fpsCap}`);
+  }
+
+  if (filters.length > 0) {
+    args.push('-vf', filters.join(','));
+  }
+
+  // Universal H.264 video stream settings
+  args.push(
+    '-c:v', 'libx264',
+    '-preset', preset,
+    '-profile:v', 'high',
+    '-level:v', '4.1',
+    '-pix_fmt', 'yuv420p',
+  );
+
+  if (rateControl === 'crf-capped') {
+    const maxrate = Math.max(150, Math.round(videoBitrateKbps));
+    const bufsize = Math.round(maxrate * 1.5);
+    args.push(
+      '-crf', String(crf),
+      '-maxrate', `${maxrate}k`,
+      '-bufsize', `${bufsize}k`,
+    );
+  } else {
+    const target = Math.max(100, Math.round(videoBitrateKbps));
+    const maxrate = Math.round(target * 1.15);
+    const bufsize = Math.round(target * 1.8);
+    args.push(
+      '-b:v', `${target}k`,
+      '-maxrate', `${maxrate}k`,
+      '-bufsize', `${bufsize}k`,
+    );
+  }
+
+  // Universal AAC audio or clean strip if video is silent
+  if (audioKbps > 0) {
+    args.push('-c:a', 'aac', '-b:a', `${audioKbps}k`, '-ar', '48000');
+    if (audioChannels === 1) {
+      args.push('-ac', '1');
+    }
+  } else {
+    args.push('-an');
+  }
+
+  // Map primary video + optional primary audio so exotic metadata/data tracks don't break muxing
+  args.push('-map', '0:v:0');
+  if (audioKbps > 0) {
+    args.push('-map', '0:a:0?');
+  }
+
+  // Move moov atom to front for instant playback/previews everywhere
+  args.push('-movflags', '+faststart', outputPath);
+  return args;
+}
+
+/**
+ * Create a complete compression blueprint for a given video and user mode.
+ *
+ * @param {object} params
+ * @param {number} params.durationSec - Video duration in seconds
+ * @param {number} [params.width] - Source video width in pixels
+ * @param {number} [params.height] - Source video height in pixels
+ * @param {number} params.fileSizeBytes - Source file size in bytes
+ * @param {boolean} [params.hasAudio=true] - Whether source has an audio track
+ * @param {'auto'|'keep'} [params.mode='auto'] - Resolution handling mode
+ * @param {number} [params.targetBytes=INITIAL_TARGET_BYTES] - Target budget in bytes
+ */
+export function buildCompressionPlan({
+  durationSec,
+  width = 0,
+  height = 0,
+  fileSizeBytes = 0,
+  hasAudio = true,
+  mode = 'auto',
+  targetBytes = INITIAL_TARGET_BYTES,
+}) {
+  const safeDuration = Math.max(0.5, Number(durationSec) || 1);
+  const totalBitrateKbps = (targetBytes * 8) / (safeDuration * 1000);
+  const { audioKbps, channels: audioChannels } = chooseAudioConfig(totalBitrateKbps, hasAudio);
+  const rawVideoKbps = Math.floor(totalBitrateKbps - audioKbps);
+  const videoBitrateKbps = Math.max(100, rawVideoKbps);
+
+  const origShortSide = width && height ? Math.min(width, height) : 0;
+  const maxShortSide = mode === 'auto' ? recommendedMaxShortSide(videoBitrateKbps) : null;
+  const { outWidth, outHeight, scaled } = computeScaledDimensions(width, height, maxShortSide);
+  const finalShortSide = outWidth && outHeight ? Math.min(outWidth, outHeight) : origShortSide || 720;
+
+  // Gently cap framerate to 24fps only on very long clips in auto mode where bits are extremely tight
+  const fpsCap = mode === 'auto' && videoBitrateKbps < 350 ? 24 : null;
+
+  // Choose visually-lossless constrained CRF when budget is abundant, else VBV-capped ABR
+  const isGenerous = videoBitrateKbps >= generousBitrateThreshold(finalShortSide);
+  const rateControl = isGenerous ? 'crf-capped' : 'abr';
+  const crf = 19;
+
+  // Estimate output size: constrained CRF often lands smaller than the full 18.7 MB cap
+  let estimatedBytes = targetBytes;
+  if (rateControl === 'crf-capped') {
+    const typicalKbps = Math.min(videoBitrateKbps, generousBitrateThreshold(finalShortSide) * 0.85);
+    const estTotalKbps = typicalKbps + audioKbps;
+    estimatedBytes = Math.min(targetBytes, Math.round((estTotalKbps * 1000 * safeDuration) / 8));
+  }
+  if (fileSizeBytes > 0 && fileSizeBytes < HARD_LIMIT_BYTES) {
+    estimatedBytes = Math.min(estimatedBytes, fileSizeBytes);
+  }
+
+  // Quality & advisory assessment for user transparency
+  const recCap = recommendedMaxShortSide(videoBitrateKbps);
+  let qualityRating = 'Virtually lossless';
+  let advisory = null;
+
+  if (mode === 'keep' && origShortSide > recCap) {
+    qualityRating = 'Bitrate-constrained';
+    advisory = `Keeping ${origShortSide}p at ${formatBitrate(videoBitrateKbps)} may soften fine detail. Switch to Auto-optimize (${recCap}p) for a sharper picture.`;
+  } else if (scaled) {
+    qualityRating = 'High clarity (auto-scaled)';
+    advisory = `Scaled ${origShortSide}p → ${finalShortSide}p so every frame keeps crisp detail under 20 MB.`;
+  } else if (isGenerous) {
+    qualityRating = 'Virtually lossless';
+  } else {
+    qualityRating = 'High quality';
+  }
+
+  return {
+    mode,
+    alreadyUnderLimit: fileSizeBytes > 0 && fileSizeBytes < HARD_LIMIT_BYTES,
+    durationSec: safeDuration,
+    origWidth: width || null,
+    origHeight: height || null,
+    outWidth,
+    outHeight,
+    scaled,
+    fpsCap,
+    totalBitrateKbps: Math.round(totalBitrateKbps),
+    videoBitrateKbps,
+    audioKbps,
+    audioChannels,
+    rateControl,
+    crf,
+    estimatedBytes,
+    qualityRating,
+    advisory,
+  };
+}
+
+/**
+ * Calibrate a tighter retry plan if an encode ever exceeds the strict 19.9 MB verification threshold.
+ */
+export function buildRetryPlan(prevPlan, actualBytes, attempt = 1) {
+  const retryTargetBytes = Math.max(14_000_000, INITIAL_TARGET_BYTES - attempt * 900_000);
+  const ratio = retryTargetBytes / Math.max(actualBytes, HARD_LIMIT_BYTES);
+  const tightenedVideoKbps = Math.max(
+    90,
+    Math.floor(prevPlan.videoBitrateKbps * ratio * 0.92),
+  );
+
+  let outWidth = prevPlan.outWidth;
+  let outHeight = prevPlan.outHeight;
+  let scaled = prevPlan.scaled;
+
+  if (prevPlan.mode === 'auto' && prevPlan.origWidth && prevPlan.origHeight) {
+    const newCap = recommendedMaxShortSide(tightenedVideoKbps);
+    const dims = computeScaledDimensions(prevPlan.origWidth, prevPlan.origHeight, newCap);
+    outWidth = dims.outWidth;
+    outHeight = dims.outHeight;
+    scaled = dims.scaled;
+  }
+
+  return {
+    ...prevPlan,
+    outWidth,
+    outHeight,
+    scaled,
+    videoBitrateKbps: tightenedVideoKbps,
+    rateControl: 'abr', // Strict VBV-capped ABR on retry to guarantee hitting budget
+    estimatedBytes: retryTargetBytes,
+  };
+}
+
+export function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 MB';
+  if (bytes < 1000) return `${bytes} B`;
+  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;
+  return `${(bytes / 1_000_000).toFixed(2)} MB`;
+}
+
+export function formatBitrate(kbps) {
+  if (!Number.isFinite(kbps) || kbps <= 0) return '—';
+  if (kbps >= 1000) return `${(kbps / 1000).toFixed(2)} Mbps`;
+  return `${Math.round(kbps)} kbps`;
+}
+
+export function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
