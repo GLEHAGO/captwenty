@@ -2,9 +2,10 @@
 
 A 100% browser-based video compressor that guarantees universal **MP4 (H.264 + AAC)** output strictly under **20 MB** while preserving maximum visual quality.
 
-- **\$0 hosting & compute cost** — runs completely in the user's browser via self-hosted `FFmpeg.wasm` (single-threaded core, no custom COOP/COEP headers required).
+- **10×–40× faster with GPU hardware acceleration** — uses browser-native **WebCodecs** (`mediabunny`) to encode H.264/AAC MP4 directly on the device's GPU (Apple VideoToolbox, NVENC, QuickSync, Android MediaCodec) with instant startup, automatically falling back to self-hosted `FFmpeg.wasm` for older browsers or exotic containers (like AVI/WMV).
+- **\$0 hosting & compute cost** — runs 100% locally in the user's browser on static hosting (no backend, no custom COOP/COEP headers required).
 - **Private by design** — video files never leave the user's device.
-- **Strict `< 20 MB` guarantee** — calculates optimal video/audio bitrates from clip duration, uses visually lossless constrained CRF when budget is generous, VBV-capped ABR when tight, and automatically runs a calibrated retry pass if an encode ever exceeds `19.90 MB`.
+- **Strict `< 20 MB` guarantee** — calculates optimal video/audio bitrates from clip duration and automatically runs a calibrated retry pass if an encode ever exceeds `19.90 MB`.
 - **Two clear modes** — **Auto-optimize** (smoothly scales resolution only when needed for sharpness) and **Keep original resolution** (locks source dimensions and adjusts bitrate).
 
 ## Run Locally

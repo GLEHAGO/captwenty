@@ -83,7 +83,19 @@ function generousBitrateThreshold(shortSide) {
 }
 
 /**
- * Build FFmpeg command-line arguments from a computed plan.
+ * Practical transparent H.264 bitrate ceiling for WebCodecs hardware encoders
+ * so very short clips don't waste bits beyond visually lossless quality.
+ */
+export function transparentWebCodecsBitrateKbps(shortSide) {
+  if (shortSide >= 1800) return 16000;
+  if (shortSide >= 1000) return 6500;
+  if (shortSide >= 680) return 3500;
+  if (shortSide >= 440) return 1800;
+  return 1000;
+}
+
+/**
+ * Build FFmpeg command-line arguments from a computed plan (used for fallback engine).
  */
 export function buildFfmpegArgs({
   inputPath,
@@ -97,7 +109,7 @@ export function buildFfmpegArgs({
   audioChannels,
   rateControl,
   crf = 19,
-  preset = 'fast',
+  preset = 'veryfast',
 }) {
   const args = ['-i', inputPath];
 
@@ -210,15 +222,26 @@ export function buildCompressionPlan({
   const rateControl = isGenerous ? 'crf-capped' : 'abr';
   const crf = 19;
 
-  // Estimate output size: constrained CRF often lands smaller than the full 18.7 MB cap
+  // Compute crisp, non-wasteful target bitrate for WebCodecs hardware encoder
+  let webCodecsVideoKbps = Math.min(
+    videoBitrateKbps,
+    transparentWebCodecsBitrateKbps(finalShortSide),
+  );
+  if (fileSizeBytes > 0 && fileSizeBytes < HARD_LIMIT_BYTES) {
+    const sourceTotalKbps = (fileSizeBytes * 8) / (safeDuration * 1000);
+    const reducedCap = Math.max(300, Math.floor((sourceTotalKbps - audioKbps) * 0.72));
+    webCodecsVideoKbps = Math.min(webCodecsVideoKbps, reducedCap);
+  }
+  webCodecsVideoKbps = Math.max(100, Math.round(webCodecsVideoKbps));
+
+  // Estimate output size: short clips with generous budget land well below 18.7 MB
   let estimatedBytes = targetBytes;
   if (rateControl === 'crf-capped') {
-    const typicalKbps = Math.min(videoBitrateKbps, generousBitrateThreshold(finalShortSide) * 0.85);
-    const estTotalKbps = typicalKbps + audioKbps;
+    const estTotalKbps = webCodecsVideoKbps + audioKbps;
     estimatedBytes = Math.min(targetBytes, Math.round((estTotalKbps * 1000 * safeDuration) / 8));
   }
   if (fileSizeBytes > 0 && fileSizeBytes < HARD_LIMIT_BYTES) {
-    estimatedBytes = Math.min(estimatedBytes, fileSizeBytes);
+    estimatedBytes = Math.min(estimatedBytes, Math.round(fileSizeBytes * 0.8));
   }
 
   // Quality & advisory assessment for user transparency
@@ -250,6 +273,7 @@ export function buildCompressionPlan({
     fpsCap,
     totalBitrateKbps: Math.round(totalBitrateKbps),
     videoBitrateKbps,
+    webCodecsVideoKbps,
     audioKbps,
     audioChannels,
     rateControl,
@@ -270,13 +294,17 @@ export function buildRetryPlan(prevPlan, actualBytes, attempt = 1) {
     90,
     Math.floor(prevPlan.videoBitrateKbps * ratio * 0.92),
   );
+  const tightenedWebCodecsKbps = Math.max(
+    90,
+    Math.floor((prevPlan.webCodecsVideoKbps || prevPlan.videoBitrateKbps) * ratio * 0.88),
+  );
 
   let outWidth = prevPlan.outWidth;
   let outHeight = prevPlan.outHeight;
   let scaled = prevPlan.scaled;
 
   if (prevPlan.mode === 'auto' && prevPlan.origWidth && prevPlan.origHeight) {
-    const newCap = recommendedMaxShortSide(tightenedVideoKbps);
+    const newCap = recommendedMaxShortSide(Math.min(tightenedVideoKbps, tightenedWebCodecsKbps));
     const dims = computeScaledDimensions(prevPlan.origWidth, prevPlan.origHeight, newCap);
     outWidth = dims.outWidth;
     outHeight = dims.outHeight;
@@ -289,6 +317,7 @@ export function buildRetryPlan(prevPlan, actualBytes, attempt = 1) {
     outHeight,
     scaled,
     videoBitrateKbps: tightenedVideoKbps,
+    webCodecsVideoKbps: tightenedWebCodecsKbps,
     rateControl: 'abr', // Strict VBV-capped ABR on retry to guarantee hitting budget
     estimatedBytes: retryTargetBytes,
   };

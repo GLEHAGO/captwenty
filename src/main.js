@@ -157,7 +157,9 @@ function updateProgressDom() {
 
   if (telemetryRightEl) {
     const parts = [];
-    if (p.speed) parts.push(`${p.speed.toFixed(2)}× speed`);
+    if (p.engine === 'webcodecs') parts.push('GPU WebCodecs');
+    else if (p.engine === 'ffmpeg') parts.push('FFmpeg fallback');
+    if (p.speed) parts.push(`${p.speed.toFixed(1)}× speed`);
     if (p.attempt > 1) parts.push(`Pass ${p.attempt}`);
     parts.push('Target < 20 MB');
     telemetryRightEl.textContent = parts.join(' · ');
@@ -489,7 +491,7 @@ function renderCompressingView() {
         </div>
 
         <details class="log-details">
-          <summary>Show technical FFmpeg log</summary>
+          <summary>Show technical engine log</summary>
           <pre class="log-box" id="log-box">${escapeHtml(state.logs.slice(-30).join('\n'))}</pre>
         </details>
       </div>
@@ -512,6 +514,7 @@ function renderResultView() {
   const otherModeLabel = otherMode === 'auto' ? 'Try Auto-optimize' : 'Try Keep original resolution';
 
   const canCompareOriginal = Boolean(meta.canPlayPreview && meta.objectUrl);
+  const engineLabel = res.engine === 'webcodecs' ? 'GPU WebCodecs' : 'FFmpeg.wasm';
 
   return `
     <main class="stage">
@@ -603,8 +606,8 @@ function renderResultView() {
           <span class="blueprint-val">MP4 · H.264</span>
         </div>
         <div class="blueprint-cell">
-          <span class="blueprint-key">Rate Control</span>
-          <span class="blueprint-val">${res.plan.rateControl === 'crf-capped' ? 'CRF 19 Capped' : formatBitrate(res.plan.videoBitrateKbps)}</span>
+          <span class="blueprint-key">Engine</span>
+          <span class="blueprint-val">${engineLabel}</span>
         </div>
       </div>
 
@@ -730,7 +733,7 @@ function render() {
       ${renderTopbar()}
       ${body}
       <footer class="footer">
-        <span>Powered by FFmpeg.wasm · Zero server uploads</span>
+        <span>GPU WebCodecs (+ FFmpeg fallback) · Zero server uploads</span>
         <span>Output strictly verified &lt; 20.00 MB</span>
       </footer>
     </div>
@@ -743,4 +746,5 @@ function render() {
 }
 
 render();
+
 

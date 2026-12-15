@@ -108,7 +108,7 @@ test('retry plan tightens bitrate and switches to strict ABR when overshoot occu
   assert.ok(retry.estimatedBytes < VERIFY_LIMIT_BYTES);
 });
 
-test('already under 20 MB files are flagged cleanly', () => {
+test('already under 20 MB files are flagged cleanly and cap WebCodecs bitrate below source', () => {
   const plan = buildCompressionPlan({
     durationSec: 20,
     width: 1280,
@@ -119,6 +119,22 @@ test('already under 20 MB files are flagged cleanly', () => {
   });
 
   assert.equal(plan.alreadyUnderLimit, true);
+  assert.ok(plan.webCodecsVideoKbps <= 3500);
   assert.equal(formatBytes(12_500_000), '12.50 MB');
   assert.equal(formatDuration(125), '2:05');
 });
+
+test('short 4s 720p clip caps WebCodecs bitrate at transparent 3.5 Mbps instead of 37 Mbps ceiling', () => {
+  const plan = buildCompressionPlan({
+    durationSec: 4,
+    width: 1280,
+    height: 720,
+    fileSizeBytes: 21_000_000,
+    hasAudio: true,
+    mode: 'auto',
+  });
+
+  assert.equal(plan.webCodecsVideoKbps, 3500);
+  assert.ok(plan.estimatedBytes < 3_000_000);
+});
+

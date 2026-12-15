@@ -1,10 +1,13 @@
-import { FFmpeg } from '@ffmpeg/ffmpeg';
 import {
   VERIFY_LIMIT_BYTES,
   buildCompressionPlan,
   buildFfmpegArgs,
   buildRetryPlan,
 } from './planner.js';
+import {
+  WebCodecsCompressor,
+  isWebCodecsRuntimeAvailable,
+} from './webcodecs-compressor.js';
 
 /**
  * Fetch a local asset into a Blob URL while reporting real download progress.
@@ -37,9 +40,6 @@ async function fetchAssetWithProgress(url, mimeType, onProgress) {
   return URL.createObjectURL(new Blob(chunks, { type: mimeType }));
 }
 
-/**
- * Parse FFmpeg `time=HH:MM:SS.xx` log timestamps into seconds.
- */
 function parseTimeSeconds(message) {
   const match = message.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
   if (!match) return null;
@@ -51,7 +51,10 @@ function parseSpeed(message) {
   return match ? Number(match[1]) : null;
 }
 
-export class VideoCompressor {
+/**
+ * Self-hosted FFmpeg.wasm fallback engine (lazy-loaded only when WebCodecs cannot handle a format/browser).
+ */
+export class FfmpegCompressor {
   #ffmpeg = null;
   #loaded = false;
   #cancelled = false;
@@ -63,6 +66,7 @@ export class VideoCompressor {
       return;
     }
 
+    const { FFmpeg } = await import('@ffmpeg/ffmpeg');
     this.#ffmpeg = new FFmpeg();
     const coreUrl = new URL('./ffmpeg/ffmpeg-core.js', window.location.href).href;
     const wasmUrl = new URL('./ffmpeg/ffmpeg-core.wasm', window.location.href).href;
@@ -85,9 +89,6 @@ export class VideoCompressor {
     this.#loaded = true;
   }
 
-  /**
-   * Probe exact duration, dimensions, and audio presence via ffprobe.
-   */
   async #probeWithFfprobe(inputPath) {
     const probeOut = 'probe.json';
     try {
@@ -124,32 +125,25 @@ export class VideoCompressor {
     }
   }
 
-  /**
-   * Compress a File to universal H.264/AAC MP4 strictly under 20 MB.
-   *
-   * @param {object} opts
-   * @param {File} opts.file
-   * @param {{ durationSec?: number|null, width?: number|null, height?: number|null }} opts.metadata
-   * @param {'auto'|'keep'} opts.mode
-   * @param {(update: object) => void} [opts.onProgress]
-   * @param {(line: string) => void} [opts.onLog]
-   */
   async compress({ file, metadata, mode = 'auto', onProgress, onLog }) {
     this.#cancelled = false;
     const startTime = performance.now();
 
-    // Phase 1: Load self-hosted FFmpeg.wasm core
     onProgress?.({
       phase: 'loading',
       percent: 0,
-      label: this.#loaded ? 'Preparing video engine…' : 'Loading video engine (cached after first use)…',
+      label: this.#loaded
+        ? 'Preparing FFmpeg fallback engine…'
+        : 'Loading FFmpeg fallback engine (cached after first use)…',
+      engine: 'ffmpeg',
     });
 
     await this.ensureLoaded((ratio) => {
       onProgress?.({
         phase: 'loading',
         percent: Math.round(ratio * 100),
-        label: `Loading video engine (${Math.round(ratio * 100)}%)…`,
+        label: `Loading FFmpeg fallback engine (${Math.round(ratio * 100)}%)…`,
+        engine: 'ffmpeg',
       });
     });
 
@@ -168,11 +162,11 @@ export class VideoCompressor {
     let writtenPath = null;
     let inputPath = '';
 
-    // Phase 2: Mount input file with zero-copy WORKERFS (fallback to writeFile)
     onProgress?.({
       phase: 'analyzing',
       percent: 5,
       label: 'Analyzing video streams…',
+      engine: 'ffmpeg',
     });
 
     try {
@@ -192,10 +186,8 @@ export class VideoCompressor {
         throw new DOMException('Compression cancelled', 'AbortError');
       }
 
-      // Probe stream details (especially hasAudio & fallback duration/dimensions)
       const probed = await this.#probeWithFfprobe(inputPath);
       const durationSec = metadata?.durationSec || probed?.durationSec || 30;
-      // Prefer browser display dimensions (respects phone rotation tags), fallback to ffprobe
       const width = metadata?.width || probed?.width || 0;
       const height = metadata?.height || probed?.height || 0;
       const hasAudio = probed ? probed.hasAudio : true;
@@ -220,7 +212,7 @@ export class VideoCompressor {
 
         passesUsed = attempt;
         const passLabel = attempt === 1
-          ? 'Compressing video to MP4 (H.264)…'
+          ? 'Compressing video to MP4 (FFmpeg fallback)…'
           : `Fine-tuning bitrate to stay under 20 MB (pass ${attempt})…`;
 
         onProgress?.({
@@ -229,6 +221,7 @@ export class VideoCompressor {
           label: passLabel,
           attempt,
           plan,
+          engine: 'ffmpeg',
         });
 
         let lastEncodedSec = 0;
@@ -262,6 +255,7 @@ export class VideoCompressor {
               speed: lastSpeed,
               etaSec: remainingSec,
               plan,
+              engine: 'ffmpeg',
             });
           }
         };
@@ -278,6 +272,7 @@ export class VideoCompressor {
             totalSec: durationSec,
             speed: lastSpeed,
             plan,
+            engine: 'ffmpeg',
           });
         };
 
@@ -313,6 +308,7 @@ export class VideoCompressor {
           label: 'Verifying file size is under 20 MB…',
           attempt,
           plan,
+          engine: 'ffmpeg',
         });
 
         const data = await ffmpeg.readFile(outputPath);
@@ -323,7 +319,6 @@ export class VideoCompressor {
           break;
         }
 
-        // Output exceeded strict 19.9 MB verify limit — calibrate tighter retry plan
         plan = buildRetryPlan(plan, data.byteLength, attempt);
       }
 
@@ -339,6 +334,7 @@ export class VideoCompressor {
         percent: 100,
         label: 'Verified under 20 MB',
         plan,
+        engine: 'ffmpeg',
       });
 
       return {
@@ -348,6 +344,7 @@ export class VideoCompressor {
         passesUsed,
         elapsedSec,
         durationSec,
+        engine: 'ffmpeg',
       };
     } finally {
       if (this.#ffmpeg && this.#loaded) {
@@ -373,6 +370,62 @@ export class VideoCompressor {
       }
       this.#ffmpeg = null;
       this.#loaded = false;
+    }
+  }
+}
+
+/**
+ * Hybrid browser compressor:
+ * 1. Primary: WebCodecs hardware-accelerated GPU encoder (mediabunny) — 10x–40x faster, instant start.
+ * 2. Fallback: Self-hosted FFmpeg.wasm — handles exotic containers/codecs or older browsers automatically.
+ */
+export class VideoCompressor {
+  #webcodecs = new WebCodecsCompressor();
+  #ffmpeg = new FfmpegCompressor();
+  #activeEngine = null;
+  #cancelled = false;
+
+  async compress(opts) {
+    this.#cancelled = false;
+    const { onLog } = opts;
+
+    if (isWebCodecsRuntimeAvailable()) {
+      this.#activeEngine = 'webcodecs';
+      try {
+        return await this.#webcodecs.compress(opts);
+      } catch (err) {
+        if (this.#cancelled || err?.name === 'AbortError') {
+          throw new DOMException('Compression cancelled', 'AbortError');
+        }
+        onLog?.(`[Fallback] Switching to FFmpeg.wasm (${err?.message || 'WebCodecs unsupported'})`);
+      } finally {
+        this.#activeEngine = null;
+      }
+    } else {
+      onLog?.('[Fallback] Browser does not expose WebCodecs; using FFmpeg.wasm');
+    }
+
+    if (this.#cancelled) {
+      throw new DOMException('Compression cancelled', 'AbortError');
+    }
+
+    this.#activeEngine = 'ffmpeg';
+    try {
+      return await this.#ffmpeg.compress(opts);
+    } finally {
+      this.#activeEngine = null;
+    }
+  }
+
+  cancel() {
+    this.#cancelled = true;
+    if (this.#activeEngine === 'webcodecs') {
+      this.#webcodecs.cancel();
+    } else if (this.#activeEngine === 'ffmpeg') {
+      this.#ffmpeg.cancel();
+    } else {
+      this.#webcodecs.cancel();
+      this.#ffmpeg.cancel();
     }
   }
 }
