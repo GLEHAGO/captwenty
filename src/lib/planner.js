@@ -5,7 +5,8 @@
 
 export const HARD_LIMIT_BYTES = 20_000_000; // 20.00 MB decimal (19.07 MiB)
 export const VERIFY_LIMIT_BYTES = 19_900_000; // 19.90 MB strict pass threshold
-export const INITIAL_TARGET_BYTES = 18_700_000; // ~6.5% headroom for MP4 muxing & VBR peaks
+export const INITIAL_TARGET_BYTES = 17_800_000; // Safe FFmpeg ABR target (~11% headroom)
+export const WEBCODECS_TARGET_BYTES = 16_500_000; // Hardware GPU VBR target (~17.5% headroom for reliable 1-pass)
 
 /**
  * Round a dimension down to the nearest even integer >= 2 (required for yuv420p H.264).
@@ -108,8 +109,8 @@ export function buildFfmpegArgs({
   audioKbps,
   audioChannels,
   rateControl,
-  crf = 19,
-  preset = 'veryfast',
+  crf = 20,
+  preset = 'ultrafast',
 }) {
   const args = ['-i', inputPath];
 
@@ -191,6 +192,7 @@ export function buildFfmpegArgs({
  * @param {number} [params.height] - Source video height in pixels
  * @param {number} params.fileSizeBytes - Source file size in bytes
  * @param {boolean} [params.hasAudio=true] - Whether source has an audio track
+ * @param {number|null} [params.actualAudioKbps=null] - Measured copied audio bitrate if stream-copying
  * @param {'auto'|'keep'} [params.mode='auto'] - Resolution handling mode
  * @param {number} [params.targetBytes=INITIAL_TARGET_BYTES] - Target budget in bytes
  */
@@ -200,44 +202,53 @@ export function buildCompressionPlan({
   height = 0,
   fileSizeBytes = 0,
   hasAudio = true,
+  actualAudioKbps = null,
   mode = 'auto',
   targetBytes = INITIAL_TARGET_BYTES,
 }) {
   const safeDuration = Math.max(0.5, Number(durationSec) || 1);
   const totalBitrateKbps = (targetBytes * 8) / (safeDuration * 1000);
-  const { audioKbps, channels: audioChannels } = chooseAudioConfig(totalBitrateKbps, hasAudio);
-  const rawVideoKbps = Math.floor(totalBitrateKbps - audioKbps);
+  const { audioKbps: plannedAudioKbps, channels: audioChannels } = chooseAudioConfig(totalBitrateKbps, hasAudio);
+  const effectiveAudioKbps = hasAudio && Number.isFinite(actualAudioKbps) && actualAudioKbps > 0
+    ? Math.round(actualAudioKbps)
+    : plannedAudioKbps;
+
+  const rawVideoKbps = Math.floor(totalBitrateKbps - effectiveAudioKbps);
   const videoBitrateKbps = Math.max(100, rawVideoKbps);
 
+  // Conservative WebCodecs GPU VBR budget (16.5 MB target) to finish in 1 pass instead of retrying
+  const wcTotalKbps = (Math.min(targetBytes, WEBCODECS_TARGET_BYTES) * 8) / (safeDuration * 1000);
+  const wcRawVideoKbps = Math.max(100, Math.floor(wcTotalKbps - effectiveAudioKbps));
+
   const origShortSide = width && height ? Math.min(width, height) : 0;
-  const maxShortSide = mode === 'auto' ? recommendedMaxShortSide(videoBitrateKbps) : null;
+  const maxShortSide = mode === 'auto' ? recommendedMaxShortSide(wcRawVideoKbps) : null;
   const { outWidth, outHeight, scaled } = computeScaledDimensions(width, height, maxShortSide);
   const finalShortSide = outWidth && outHeight ? Math.min(outWidth, outHeight) : origShortSide || 720;
 
   // Gently cap framerate to 24fps only on very long clips in auto mode where bits are extremely tight
-  const fpsCap = mode === 'auto' && videoBitrateKbps < 350 ? 24 : null;
+  const fpsCap = mode === 'auto' && wcRawVideoKbps < 350 ? 24 : null;
 
   // Choose visually-lossless constrained CRF when budget is abundant, else VBV-capped ABR
   const isGenerous = videoBitrateKbps >= generousBitrateThreshold(finalShortSide);
   const rateControl = isGenerous ? 'crf-capped' : 'abr';
-  const crf = 19;
+  const crf = 20;
 
   // Compute crisp, non-wasteful target bitrate for WebCodecs hardware encoder
   let webCodecsVideoKbps = Math.min(
-    videoBitrateKbps,
+    wcRawVideoKbps,
     transparentWebCodecsBitrateKbps(finalShortSide),
   );
   if (fileSizeBytes > 0 && fileSizeBytes < HARD_LIMIT_BYTES) {
     const sourceTotalKbps = (fileSizeBytes * 8) / (safeDuration * 1000);
-    const reducedCap = Math.max(300, Math.floor((sourceTotalKbps - audioKbps) * 0.72));
+    const reducedCap = Math.max(300, Math.floor((sourceTotalKbps - effectiveAudioKbps) * 0.72));
     webCodecsVideoKbps = Math.min(webCodecsVideoKbps, reducedCap);
   }
   webCodecsVideoKbps = Math.max(100, Math.round(webCodecsVideoKbps));
 
-  // Estimate output size: short clips with generous budget land well below 18.7 MB
-  let estimatedBytes = targetBytes;
+  // Estimate output size: short clips with generous budget land well below 18 MB
+  let estimatedBytes = Math.min(targetBytes, WEBCODECS_TARGET_BYTES);
   if (rateControl === 'crf-capped') {
-    const estTotalKbps = webCodecsVideoKbps + audioKbps;
+    const estTotalKbps = webCodecsVideoKbps + effectiveAudioKbps;
     estimatedBytes = Math.min(targetBytes, Math.round((estTotalKbps * 1000 * safeDuration) / 8));
   }
   if (fileSizeBytes > 0 && fileSizeBytes < HARD_LIMIT_BYTES) {
@@ -245,13 +256,13 @@ export function buildCompressionPlan({
   }
 
   // Quality & advisory assessment for user transparency
-  const recCap = recommendedMaxShortSide(videoBitrateKbps);
+  const recCap = recommendedMaxShortSide(wcRawVideoKbps);
   let qualityRating = 'Virtually lossless';
   let advisory = null;
 
   if (mode === 'keep' && origShortSide > recCap) {
     qualityRating = 'Bitrate-constrained';
-    advisory = `Keeping ${origShortSide}p at ${formatBitrate(videoBitrateKbps)} may soften fine detail. Switch to Auto-optimize (${recCap}p) for a sharper picture.`;
+    advisory = `Keeping ${origShortSide}p at ${formatBitrate(webCodecsVideoKbps)} may soften fine detail. Switch to Auto-optimize (${recCap}p) for a sharper picture.`;
   } else if (scaled) {
     qualityRating = 'High clarity (auto-scaled)';
     advisory = `Scaled ${origShortSide}p → ${finalShortSide}p so every frame keeps crisp detail under 20 MB.`;
@@ -274,7 +285,8 @@ export function buildCompressionPlan({
     totalBitrateKbps: Math.round(totalBitrateKbps),
     videoBitrateKbps,
     webCodecsVideoKbps,
-    audioKbps,
+    audioKbps: plannedAudioKbps,
+    effectiveAudioKbps,
     audioChannels,
     rateControl,
     crf,
@@ -285,18 +297,23 @@ export function buildCompressionPlan({
 }
 
 /**
- * Calibrate a tighter retry plan if an encode ever exceeds the strict 19.9 MB verification threshold.
+ * Calibrate a decisive retry plan if an encode ever exceeds the strict 19.9 MB verification threshold.
+ * Accounts for audio bytes explicitly so Pass 2 lands comfortably under 20 MB without needing a Pass 3.
  */
 export function buildRetryPlan(prevPlan, actualBytes, attempt = 1) {
-  const retryTargetBytes = Math.max(14_000_000, INITIAL_TARGET_BYTES - attempt * 900_000);
-  const ratio = retryTargetBytes / Math.max(actualBytes, HARD_LIMIT_BYTES);
+  const retryTargetBytes = Math.max(13_000_000, 15_200_000 - (attempt - 1) * 1_200_000);
+  const audioBytesEst = ((prevPlan.effectiveAudioKbps || prevPlan.audioKbps || 0) * 1000 * prevPlan.durationSec) / 8;
+  const actualVideoBytes = Math.max(1_000_000, actualBytes - audioBytesEst);
+  const targetVideoBytes = Math.max(1_000_000, retryTargetBytes - audioBytesEst);
+  const ratio = Math.min(0.82, targetVideoBytes / actualVideoBytes);
+
   const tightenedVideoKbps = Math.max(
     90,
-    Math.floor(prevPlan.videoBitrateKbps * ratio * 0.92),
+    Math.floor(prevPlan.videoBitrateKbps * ratio * 0.90),
   );
   const tightenedWebCodecsKbps = Math.max(
     90,
-    Math.floor((prevPlan.webCodecsVideoKbps || prevPlan.videoBitrateKbps) * ratio * 0.88),
+    Math.floor((prevPlan.webCodecsVideoKbps || prevPlan.videoBitrateKbps) * ratio * 0.85),
   );
 
   let outWidth = prevPlan.outWidth;

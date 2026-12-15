@@ -358,7 +358,7 @@ function updateProgressDom() {
 }
 
 async function startCompression() {
-  if (state.items.length === 0) return;
+  if (state.items.length === 0 || state.view === 'compressing') return;
 
   // Enforce Free daily limit / batch gate before compressing
   const entitlement = checkEntitlement(state.items.length);

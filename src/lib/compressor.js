@@ -201,7 +201,7 @@ export class FfmpegCompressor {
         mode,
       });
 
-      const maxAttempts = 3;
+      const maxAttempts = 2;
       let finalBytes = null;
       let passesUsed = 0;
 
@@ -212,8 +212,8 @@ export class FfmpegCompressor {
 
         passesUsed = attempt;
         const passLabel = attempt === 1
-          ? 'Compressing video to MP4 (FFmpeg fallback)…'
-          : `Fine-tuning bitrate to stay under 20 MB (pass ${attempt})…`;
+          ? 'Compressing in compatibility mode (FFmpeg)…'
+          : 'Pass 1 exceeded 20 MB — tightening bitrate for final pass…';
 
         onProgress?.({
           phase: 'compressing',

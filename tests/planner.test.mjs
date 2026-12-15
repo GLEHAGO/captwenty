@@ -138,3 +138,28 @@ test('short 4s 720p clip caps WebCodecs bitrate at transparent 3.5 Mbps instead 
   assert.ok(plan.estimatedBytes < 3_000_000);
 });
 
+test('high-bitrate copied audio (320 kbps) reduces WebCodecs video budget so Pass 1 stays under 20 MB', () => {
+  const planDefault = buildCompressionPlan({
+    durationSec: 90,
+    width: 1920,
+    height: 1080,
+    fileSizeBytes: 120_000_000,
+    hasAudio: true,
+    actualAudioKbps: 128,
+    mode: 'auto',
+  });
+  const planFatAudio = buildCompressionPlan({
+    durationSec: 90,
+    width: 1920,
+    height: 1080,
+    fileSizeBytes: 120_000_000,
+    hasAudio: true,
+    actualAudioKbps: 320,
+    mode: 'auto',
+  });
+
+  assert.ok(planFatAudio.webCodecsVideoKbps < planDefault.webCodecsVideoKbps);
+  assert.equal(planDefault.webCodecsVideoKbps - planFatAudio.webCodecsVideoKbps, 192);
+});
+
+
